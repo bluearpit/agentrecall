@@ -128,3 +128,35 @@ def test_agent_home_file_reports_conflict_and_not_installed(home: Path, layout: 
     status = runner.invoke(app, ["status"])
     codex_line = next(line for line in status.stdout.splitlines() if "codex " in line)
     assert "installed=no" in codex_line
+
+
+def test_status_skills_and_instructions_for_gemini_and_antigravity(
+    home: Path, layout: Layout
+) -> None:
+    skill = layout.agents_skills / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (home / ".gemini" / "config").mkdir(parents=True)
+
+    status = runner.invoke(app, ["status", "--verbose"])
+    assert status.exit_code == 0
+    gemini_line = next(
+        line for line in status.stdout.splitlines() if line.strip().startswith("gemini ")
+    )
+    agy_line = next(
+        line for line in status.stdout.splitlines() if line.strip().startswith("antigravity ")
+    )
+    assert "installed=yes" in gemini_line
+    assert "skills=1 native" in gemini_line
+    assert "installed=yes" in agy_line
+    assert "skills=0/1 linked" in agy_line
+    assert "antigravity=missing" in status.stdout
+
+    linked_skills = runner.invoke(app, ["skills", "--agent", "antigravity", "--apply"])
+    assert linked_skills.exit_code == 0
+    assert (home / ".gemini" / "config" / "skills" / "demo").is_symlink()
+
+    linked_gemini = runner.invoke(app, ["instructions", "--apply"])
+    assert linked_gemini.exit_code == 0
+    assert (home / ".gemini" / "GEMINI.md").is_symlink()
+    assert (home / ".gemini" / "config" / "AGENTS.md").is_symlink()

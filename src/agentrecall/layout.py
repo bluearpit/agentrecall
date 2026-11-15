@@ -15,6 +15,8 @@ class AgentName(StrEnum):
     codex = "codex"
     pi = "pi"
     opencode = "opencode"
+    gemini = "gemini"
+    antigravity = "antigravity"
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +116,21 @@ class Layout:
     def opencode_home(self) -> Path:
         return self.xdg_config_home / "opencode"
 
+    @property
+    def gemini_home(self) -> Path:
+        configured = self.env.get("GEMINI_CLI_HOME", "").strip()
+        if configured:
+            return Path(configured).expanduser() / ".gemini"
+        return self.home / ".gemini"
+
+    @property
+    def antigravity_home(self) -> Path:
+        return self.home / ".gemini" / "config"
+
+    @property
+    def antigravity_cli_home(self) -> Path:
+        return self.home / ".gemini" / "antigravity-cli"
+
     def agent(self, name: AgentName) -> AgentSpec:
         if name is AgentName.claude:
             home = self.claude_home
@@ -168,6 +185,34 @@ class Layout:
                 detect_path=home,
                 link_instructions_only_when_installed=True,
             )
+        if name is AgentName.gemini:
+            home = self.gemini_home
+            return AgentSpec(
+                name=name,
+                display_name="Gemini CLI",
+                home=home,
+                skills_dir=home / "skills",
+                reads_agents_skills_natively=True,
+                instruction_file=home / "GEMINI.md",
+                instruction_kind="GEMINI.md",
+                transcripts_glob="tmp/*/chats/session-*",
+                detect_path=home,
+                link_instructions_only_when_installed=True,
+            )
+        if name is AgentName.antigravity:
+            home = self.antigravity_home
+            return AgentSpec(
+                name=name,
+                display_name="Antigravity",
+                home=home,
+                skills_dir=home / "skills",
+                reads_agents_skills_natively=False,
+                instruction_file=home / "AGENTS.md",
+                instruction_kind="AGENTS.md",
+                transcripts_glob="",
+                detect_path=home,
+                link_instructions_only_when_installed=True,
+            )
         home = self.opencode_home
         return AgentSpec(
             name=name,
@@ -190,6 +235,8 @@ class Layout:
                 AgentName.codex,
                 AgentName.pi,
                 AgentName.opencode,
+                AgentName.gemini,
+                AgentName.antigravity,
             )
         )
 

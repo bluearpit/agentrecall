@@ -44,7 +44,7 @@ agentrecall upgrade
 agentrecall upgrade --apply
 ```
 
-The history index is `~/.agents/history/index.sqlite`. That path is outside the project workspace. After `agentrecall permissions --apply`, Claude, Codex, and OpenCode get write access to it; Cursor CLI allowlists `agentrecall` but still has no extra-root mapping. If a sandbox blocks the command, request the permission once and continue. Do not scrape transcript files yourself.
+The history index is `~/.agents/history/index.sqlite`. That path is outside the project workspace. After `agentrecall permissions --apply`, Claude, Codex, OpenCode, Gemini CLI, and Antigravity CLI get write access to it; Cursor CLI allowlists `agentrecall` but still has no extra-root mapping. If a sandbox blocks the command, request the permission once and continue. Do not scrape transcript files yourself.
 
 Default to the current project. `--cwd` matches the whole repository, so a query from any checkout also returns chats from its sibling git worktrees:
 
@@ -88,8 +88,8 @@ agentrecall history search "<query>" --cwd .
 
 Optional flags:
 
-- `--agent claude|cursor|codex|pi` to limit the source. Leave it off unless the user names an agent; the work may have happened in another one
-- `--branch <name-or-glob>` on `search`, `list`, and `commands`. Claude and Codex record the branch themselves; Cursor and Pi chats get the branch only when they ran inside a linked worktree
+- `--agent claude|cursor|codex|pi|gemini` to limit the source. Leave it off unless the user names an agent; the work may have happened in another one
+- `--branch <name-or-glob>` on `search`, `list`, and `commands`. Claude and Codex record the branch themselves; Cursor, Pi, and Gemini CLI chats get the branch only when they ran inside a linked worktree
 - `--this-worktree` on `search`, `list`, and `commands` to exclude sibling worktrees
 - `agentrecall history worktrees --cwd .` for one table per repo: worktree, branch, chats per agent, last activity
 - `--sort relevance` (default) or `--sort recent`

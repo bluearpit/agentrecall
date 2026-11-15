@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,25 @@ def test_compile_shell_and_fetch() -> None:
     assert 'decision = "forbidden"' in rules.codex_rules
     assert rules.opencode_bash["git status *"] == "allow"
     assert rules.opencode_edit == "allow"
+    parsed_gemini = tomllib.loads(rules.gemini_policy)
+    gemini_rules = parsed_gemini["rule"]
+    assert any(
+        r["toolName"] == "run_shell_command"
+        and r.get("commandPrefix") == "git status"
+        and r["decision"] == "allow"
+        for r in gemini_rules
+    )
+    assert any(
+        r["toolName"] == "run_shell_command"
+        and r.get("commandPrefix") == "git push --force"
+        and r["decision"] == "deny"
+        for r in gemini_rules
+    )
+    assert any(r["toolName"] == "web_fetch" and r["decision"] == "allow" for r in gemini_rules)
+    assert any(r["toolName"] == "write_file" and r["decision"] == "allow" for r in gemini_rules)
+    assert "command(git status*)" in rules.antigravity_allow
+    assert "read_url(github.com)" in rules.antigravity_allow
+    assert "command(git push --force*)" in rules.antigravity_deny
 
 
 def test_compile_external_write_history(home: Path) -> None:
@@ -230,3 +250,45 @@ def test_blocked_write_does_not_mutate_managed_roots(home: Path, layout: Layout)
     managed_file = layout.permissions_managed_file
     if managed_file.is_file():
         assert "codex_writable_roots" not in managed_file.read_text(encoding="utf-8")
+
+
+def test_gemini_and_antigravity_permissions_apply_and_project(
+    home: Path, layout: Layout, tmp_path: Path
+) -> None:
+    init_policy(layout.permissions_file, dry_run=False)
+    agy_settings = home / ".gemini" / "antigravity-cli" / "settings.json"
+    agy_settings.parent.mkdir(parents=True)
+    agy_settings.write_text(
+        json.dumps({"toolPermission": "default", "permissions": {"allow": ["command(make*)"]}}),
+        encoding="utf-8",
+    )
+    agy_config_json = home / ".gemini" / "config" / "config.json"
+    agy_config_json.parent.mkdir(parents=True)
+    agy_config_json.write_text('{"keep": true}\n', encoding="utf-8")
+
+    lines, failed = sync_permissions(layout, cwd=None, dry_run=False)
+    assert failed == 0
+    assert any("policies/agentrecall.toml" in line for line in lines)
+
+    gemini_toml = tomllib.loads((home / ".gemini" / "policies" / "agentrecall.toml").read_text())
+    assert any(r.get("commandPrefix") == "agentrecall" for r in gemini_toml["rule"])
+    gemini_settings = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+    history = str(home / ".agents" / "history")
+    assert history in gemini_settings["context"]["includeDirectories"]
+
+    agy_data = json.loads(agy_settings.read_text(encoding="utf-8"))
+    assert agy_data["toolPermission"] == "default"
+    assert "command(make*)" in agy_data["permissions"]["allow"]
+    assert "command(agentrecall*)" in agy_data["permissions"]["allow"]
+    assert f"write_file({history})" in agy_data["permissions"]["allow"]
+    assert "command(git push --force*)" in agy_data["permissions"]["deny"]
+    assert agy_config_json.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+    project = tmp_path / "repo"
+    (project / ".git").mkdir(parents=True)
+    init_policy(project / ".agents" / "permissions.yaml", dry_run=False)
+    project_lines, project_failed = sync_permissions(layout, cwd=project, dry_run=False)
+    assert project_failed == 0
+    assert (project / ".gemini" / "policies" / "agentrecall.toml").is_file()
+    assert (project / ".gemini" / "settings.json").is_file()
+    assert any("Antigravity CLI" in line and "user-global" in line for line in project_lines)

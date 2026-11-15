@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -225,6 +226,13 @@ def discover_transcripts(layout: Layout) -> list[tuple[AgentName, Path]]:
     if layout.pi_sessions_dir.is_dir():
         for path in layout.pi_sessions_dir.glob("**/*.jsonl"):
             found.append((AgentName.pi, path))
+    gemini = layout.agent(AgentName.gemini)
+    gemini_tmp = gemini.home / "tmp"
+    if gemini_tmp.is_dir():
+        for pattern in ("*/chats/session-*.jsonl", "*/chats/session-*.json"):
+            for path in gemini_tmp.glob(pattern):
+                if path.is_file():
+                    found.append((AgentName.gemini, path))
     return found
 
 
@@ -241,6 +249,40 @@ def agent_from_source_path(path: Path) -> AgentName | None:
         return AgentName.codex
     if "/.pi/agent/sessions/" in posix or posix.startswith(".pi/agent/sessions/"):
         return AgentName.pi
+    if ("/.gemini/" in posix or posix.startswith(".gemini/")) and "chats" in parts:
+        return AgentName.gemini
+    return None
+
+
+def _infer_gemini_cwd(path: Path) -> str | None:
+    if path.parent.name != "chats":
+        return None
+    project_dir = path.parent.parent
+    project_root_file = project_dir / ".project_root"
+    if project_root_file.is_file():
+        try:
+            text = project_root_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if text and Path(text).is_absolute():
+            return text
+    projects_file = project_dir.parent.parent / "projects.json"
+    if projects_file.is_file():
+        try:
+            loaded = json.loads(projects_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            projects = loaded.get("projects")
+            if isinstance(projects, dict):
+                for abs_path, slug in projects.items():
+                    if (
+                        isinstance(abs_path, str)
+                        and isinstance(slug, str)
+                        and slug == project_dir.name
+                        and Path(abs_path).is_absolute()
+                    ):
+                        return abs_path
     return None
 
 
@@ -268,6 +310,8 @@ def infer_cwd_from_source_path(
         encoded = parts[parts.index("agent-transcripts") - 1]
         decoded = decode_encoded_project(encoded, root=walk_root)
         return None if decoded is None else str(decoded)
+    if agent is AgentName.gemini:
+        return _infer_gemini_cwd(path)
     return None
 
 
