@@ -4,17 +4,17 @@
 
 Agent Recall turns `~/.agents` into a portable home directory for coding agents. Keep skills, global instructions, a **small permission policy**, and searchable project history in one place, then expose each part through the adapter its agent understands.
 
-The name includes “recall,” but transcript search is only one part of the product. The CLI is `agentrecall` (previously `dotagents`). Cursor, Codex, and OpenCode already read `~/.agents`; Claude Code does not, so this CLI links only where a tool cannot see it. Permissions are **translated from a small YAML policy**, not copied from each tool's approval history.
+The name includes “recall,” but transcript search is only one part of the product. The CLI is `agentrecall` (previously `dotagents`). Cursor, Codex, OpenCode, and Gemini CLI already read `~/.agents`; Claude Code and Antigravity do not, so this CLI links only where a tool cannot see it. Permissions are **translated from a small YAML policy**, not copied from each tool's approval history.
 
 ## What syncs
 
 | Thing | Shared? | How |
 | --- | --- | --- |
-| Skills (`SKILL.md`) | Yes | Canonical `~/.agents/skills/`. Directory symlink into `~/.claude/skills/`. |
-| Global instructions | Yes | Canonical `~/.agents/AGENTS.md`. File symlink (or hardlink) to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.pi/agent/AGENTS.md` (Pi only when `~/.pi/agent` exists, unless `--agent pi`). |
+| Skills (`SKILL.md`) | Yes | Canonical `~/.agents/skills/`. Directory symlink into `~/.claude/skills/` and (when `~/.gemini/config` exists or `--agent antigravity`) `~/.gemini/config/skills/`. |
+| Global instructions | Yes | Canonical `~/.agents/AGENTS.md`. File symlink (or hardlink) to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and (when installed or `--agent`) `~/.pi/agent/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.gemini/config/AGENTS.md`. |
 | Project instructions | Yes, with a shim | Repo `AGENTS.md` is the source. `agentrecall project` writes `CLAUDE.md` containing `@AGENTS.md` if that file is missing. |
-| Chats | Search only | Native JSONL stays put. SQLite FTS index at `~/.agents/history/index.sqlite`. |
-| Permissions | Partial | Canonical `permissions.yaml`. Shell/fetch rules for every agent, plus `external_write` extra roots for Claude, Codex, and OpenCode. Cursor CLI gets allowlisted commands only. |
+| Chats | Search only | Native transcripts stay put. SQLite FTS index at `~/.agents/history/index.sqlite`. |
+| Permissions | Partial | Canonical `permissions.yaml`. Shell/fetch rules for every agent, plus `external_write` extra roots for Claude, Codex, OpenCode, Gemini CLI, and Antigravity CLI. Cursor CLI gets allowlisted commands only. |
 | MCP ids, YOLO modes, full OS sandbox profiles | No | Product-specific; not copied. |
 | Cursor User Rules | No | They live in the Cursor UI, not a documented file. Paste the same text into **Customize → Rules**. |
 
@@ -95,7 +95,7 @@ agentrecall permissions --cwd . --apply # project .agents/permissions.yaml -> pr
 
 `--link-mode auto|symlink|hardlink` applies to files. Skill folders always symlink.
 
-`instructions init` creates only the canonical file. `instructions link` activates file-based adapters for Claude Code, Codex, and Pi, optionally for one `--agent`. Without `--agent`, Pi is skipped if its agent directory does not exist yet. When `~/.agents/AGENTS.md` does not exist, `instructions init` seeds it from the first non-empty file among `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.pi/agent/AGENTS.md`, and warns if a later one differs. Linking replaces an adapter file that matches the canonical text after normalization. A file that differs is reported as a conflict, left untouched, and makes the command exit non-zero; merge it into `~/.agents/AGENTS.md`, remove it, and link again. `instructions show` prints the exact canonical text to paste into Cursor or OpenCode's UI; there are no target-specific transformations.
+`instructions init` creates only the canonical file. `instructions link` activates file-based adapters for Claude Code, Codex, Pi, Gemini CLI, and Antigravity, optionally for one `--agent`. Without `--agent`, Pi, Gemini CLI, and Antigravity are skipped if their agent directories do not exist yet. When `~/.agents/AGENTS.md` does not exist, `instructions init` seeds it from the first non-empty file among `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.pi/agent/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.gemini/config/AGENTS.md`, and warns if a later one differs. Linking replaces an adapter file that matches the canonical text after normalization. A file that differs is reported as a conflict, left untouched, and makes the command exit non-zero; merge it into `~/.agents/AGENTS.md`, remove it, and link again. `instructions show` prints the exact canonical text to paste into Cursor or OpenCode's UI; there are no target-specific transformations.
 
 ## Layout
 
@@ -111,12 +111,14 @@ agentrecall permissions --cwd . --apply # project .agents/permissions.yaml -> pr
 The instruction model is one source of truth with generated or manually synchronized adapters:
 
 ```text
-~/.agents/AGENTS.md        source of truth
-├── ~/.claude/CLAUDE.md    symlink or hardlink adapter
-├── ~/.codex/AGENTS.md     symlink or hardlink adapter
-├── ~/.pi/agent/AGENTS.md  symlink or hardlink adapter
-├── Cursor User Rules      paste from `instructions show`
-└── OpenCode instructions  paste from `instructions show`
+~/.agents/AGENTS.md              source of truth
+├── ~/.claude/CLAUDE.md          symlink or hardlink adapter
+├── ~/.codex/AGENTS.md           symlink or hardlink adapter
+├── ~/.pi/agent/AGENTS.md        symlink or hardlink adapter
+├── ~/.gemini/GEMINI.md          symlink or hardlink adapter
+├── ~/.gemini/config/AGENTS.md   symlink or hardlink adapter
+├── Cursor User Rules            paste from `instructions show`
+└── OpenCode instructions        paste from `instructions show`
 ```
 
 | Agent | Skills | Global instructions | Transcripts (search) |
@@ -126,8 +128,10 @@ The instruction model is one source of truth with generated or manually synchron
 | Codex | reads `~/.agents/skills` | `~/.codex/AGENTS.md` | `~/.codex/sessions/**/*.jsonl` |
 | Pi | reads `~/.agents/skills` | `~/.pi/agent/AGENTS.md` | `~/.pi/agent/sessions/**/*.jsonl` |
 | OpenCode | reads `~/.agents/skills` | — | not indexed |
+| Gemini CLI | reads `~/.agents/skills` | `~/.gemini/GEMINI.md` | `~/.gemini/tmp/*/chats/session-*.{jsonl,json}` |
+| Antigravity | `~/.gemini/config/skills` (needs link) | `~/.gemini/config/AGENTS.md` | not indexed |
 
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, and `PI_CODING_AGENT_SESSION_DIR` are honored. Pi session files follow [Pi's documented JSONL format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md). The session header supplies its ID, cwd, and start time; the latest `session_info` entry supplies an optional name. Unnamed sessions use the first user message as the title. Pi bash calls appear in `history commands --agent pi` and `history show`. Pi's native files stay in place.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, and `GEMINI_CLI_HOME` are honored. Pi session files follow [Pi's documented JSONL format](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md). The session header supplies its ID, cwd, and start time; the latest `session_info` entry supplies an optional name. Unnamed sessions use the first user message as the title. Pi bash calls appear in `history commands --agent pi` and `history show`. Pi's native files stay in place.
 
 History is keyed by project directory (and git root when present). Search, list, and commands default to the current project (`--cwd .`). Pass `--cwd /path/to/project` for one other repo, or `--all` for every indexed project. The index uses SQLite WAL mode and a busy timeout. When transcripts have not changed, searches use read-only connections; changed transcripts are parsed before a short write transaction. This allows parallel searches without turning every read into an index write.
 
@@ -172,6 +176,9 @@ external_write:
 | Codex | `~/.codex/rules/agentrecall.rules` or project `.codex/rules/agentrecall.rules` | `prefix_rule` allow/forbidden |
 | Codex | `~/.codex/config.toml` or project `.codex/config.toml` | `sandbox_workspace_write.writable_roots` for `external_write` |
 | OpenCode | `opencode.json` | `permission.bash` / `webfetch` / `edit` / `external_directory` |
+| Gemini CLI | `~/.gemini/policies/agentrecall.toml` or `.gemini/policies/agentrecall.toml` | `[[rule]]` for `run_shell_command`, `web_fetch`, `write_file`, and `replace` |
+| Gemini CLI | `~/.gemini/settings.json` or `.gemini/settings.json` | `context.includeDirectories` for `external_write` |
+| Antigravity CLI | `~/.gemini/antigravity-cli/settings.json` | `permissions.allow` / `permissions.deny` (`command(...)`, `read_url(...)`, `write_file(...)`; user-global only) |
 
 The default policy allowlists `agentrecall` and grants `~/.agents/history` so history search can update the index without a one-off sandbox prompt. Add more paths under `external_write` if you also want `~/.agents/skills` writable.
 

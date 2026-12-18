@@ -172,6 +172,34 @@ def test_agent_home_file_is_conflict_not_crash(home: Path, layout: Layout) -> No
     assert (home / ".codex").read_text(encoding="utf-8") == "not a dir\n"
 
 
+def test_link_gemini_and_antigravity_when_installed(home: Path, layout: Layout) -> None:
+    init_instructions(layout, dry_run=False)
+    gemini_home = home / ".gemini"
+    antigravity_home = gemini_home / "config"
+    antigravity_home.mkdir(parents=True)
+
+    _, conflicts = sync_instructions(layout, dry_run=False, mode=LinkMode.auto)
+    assert conflicts == 0
+    assert is_linked_to(gemini_home / "GEMINI.md", layout.agents_instructions)
+    assert is_linked_to(antigravity_home / "AGENTS.md", layout.agents_instructions)
+
+
+def test_existing_gemini_and_antigravity_seed_canonical(home: Path, layout: Layout) -> None:
+    gemini_file = home / ".gemini" / "GEMINI.md"
+    gemini_file.parent.mkdir(parents=True)
+    gemini_file.write_text("# Global GEMINI.md Instructions\n\nUse pathlib.\n", encoding="utf-8")
+
+    lines, conflicts = sync_instructions(layout, dry_run=False, mode=LinkMode.auto)
+
+    assert conflicts == 0
+    assert f"canonical source: {gemini_file}" in lines
+    assert (
+        layout.agents_instructions.read_text(encoding="utf-8")
+        == "# Global agent instructions\n\nUse pathlib.\n"
+    )
+    assert is_linked_to(gemini_file, layout.agents_instructions)
+
+
 def test_write_canonical_conflict_when_agents_home_is_file(home: Path, layout: Layout) -> None:
     (home / ".agents").write_text("not a dir\n", encoding="utf-8")
 

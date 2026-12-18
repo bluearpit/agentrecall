@@ -44,3 +44,28 @@ def test_pi_reads_agents_skills_and_uses_agent_dir_instructions(
     moved = Layout.from_environ().agent(AgentName.pi)
     assert moved.instruction_file == custom / "AGENTS.md"
     assert AgentName.pi in {spec.name for spec in Layout.from_environ().agents()}
+
+
+def test_gemini_and_antigravity_layout_and_env_override(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout = Layout.from_environ()
+    gemini = layout.agent(AgentName.gemini)
+    assert gemini.home == home / ".gemini"
+    assert gemini.reads_agents_skills_natively is True
+    assert gemini.instruction_file == home / ".gemini" / "GEMINI.md"
+
+    antigravity = layout.agent(AgentName.antigravity)
+    assert antigravity.home == home / ".gemini" / "config"
+    assert antigravity.skills_dir == home / ".gemini" / "config" / "skills"
+    assert antigravity.reads_agents_skills_natively is False
+    assert antigravity.instruction_file == home / ".gemini" / "config" / "AGENTS.md"
+
+    custom_gemini = home / "custom-gemini"
+    monkeypatch.setenv("GEMINI_CLI_HOME", str(custom_gemini))
+    moved = Layout.from_environ()
+    assert moved.agent(AgentName.gemini).home == custom_gemini / ".gemini"
+    assert moved.agent(AgentName.antigravity).home == home / ".gemini" / "config"
+    names = {spec.name for spec in moved.agents()}
+    assert AgentName.gemini in names
+    assert AgentName.antigravity in names

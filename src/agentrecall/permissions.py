@@ -69,6 +69,10 @@ class NativeRules:
     opencode_external: dict[str, str] = field(default_factory=dict)
     codex_rules: str = ""
     codex_writable_roots: tuple[str, ...] = ()
+    gemini_policy: str = ""
+    gemini_include_dirs: tuple[str, ...] = ()
+    antigravity_allow: tuple[str, ...] = ()
+    antigravity_deny: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
 
 
@@ -158,6 +162,33 @@ def _cursor_shell(command: str) -> str:
     return f"Shell({command})"
 
 
+def _antigravity_command(command: str) -> str:
+    stripped = command.rstrip()
+    if stripped.endswith("*"):
+        return f"command({stripped})"
+    return f"command({stripped}*)"
+
+
+def _gemini_toml_rule(
+    *,
+    tool_name: str,
+    decision: str,
+    priority: int,
+    command_prefix: str | None = None,
+    args_pattern: str | None = None,
+) -> str:
+    lines = [
+        "[[rule]]",
+        f"toolName = {json.dumps(tool_name)}",
+    ]
+    if command_prefix is not None:
+        lines.append(f"commandPrefix = {json.dumps(command_prefix)}")
+    if args_pattern is not None:
+        lines.append(f"argsPattern = {json.dumps(args_pattern)}")
+    lines.extend([f"decision = {json.dumps(decision)}", f"priority = {priority}"])
+    return "\n".join(lines) + "\n"
+
+
 def _starlark_list(tokens: list[str]) -> str:
     inner = ", ".join(json.dumps(token) for token in tokens)
     return f"[{inner}]"
@@ -180,6 +211,9 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
     opencode_fetch: dict[str, str] = {}
     opencode_external: dict[str, str] = {}
     codex_blocks: list[str] = [MANAGED_HEADER]
+    gemini_blocks: list[str] = [MANAGED_HEADER]
+    antigravity_allow: list[str] = []
+    antigravity_deny: list[str] = []
 
     for command in policy.allow_shell:
         tokens = _shell_tokens(command)
@@ -188,6 +222,7 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
             continue
         claude_allow.append(_claude_bash(command))
         cursor_allow.append(_cursor_shell(command))
+        antigravity_allow.append(_antigravity_command(command))
         opencode_bash[f"{command} *"] = "allow"
         if command.endswith("*"):
             opencode_bash[command] = "allow"
@@ -202,6 +237,14 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
                 '    justification = "agentrecall allow_shell",\n'
                 ")\n"
             )
+            gemini_blocks.append(
+                _gemini_toml_rule(
+                    tool_name="run_shell_command",
+                    decision="allow",
+                    priority=100,
+                    command_prefix=" ".join(pattern),
+                )
+            )
 
     for command in policy.deny_shell:
         tokens = _shell_tokens(command)
@@ -210,6 +253,7 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
             continue
         claude_deny.append(_claude_bash(command))
         cursor_deny.append(_cursor_shell(command))
+        antigravity_deny.append(_antigravity_command(command))
         opencode_bash[f"{command} *"] = "deny"
         pattern = [token for token in tokens if token != "*"]
         if pattern:
@@ -220,6 +264,14 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
                 '    justification = "agentrecall deny_shell",\n'
                 ")\n"
             )
+            gemini_blocks.append(
+                _gemini_toml_rule(
+                    tool_name="run_shell_command",
+                    decision="deny",
+                    priority=200,
+                    command_prefix=" ".join(pattern),
+                )
+            )
 
     for host_raw in policy.allow_fetch:
         host = _fetch_host(host_raw)
@@ -228,21 +280,38 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
             continue
         claude_allow.append(f"WebFetch(domain:{host})")
         cursor_allow.append(f"WebFetch({host})")
+        antigravity_allow.append(f"read_url({host})")
         opencode_fetch[f"*{host}*"] = "allow"
+        args_pattern = rf'https?://([^/"\s]+\.)?{re.escape(host)}([/:?"\s]|$)'
+        gemini_blocks.append(
+            _gemini_toml_rule(
+                tool_name="web_fetch",
+                decision="allow",
+                priority=100,
+                args_pattern=args_pattern,
+            )
+        )
 
     opencode_edit = "allow" if policy.workspace_write else None
     if policy.workspace_write:
         claude_allow.extend(["Edit", "Write"])
+        for tool_name in ("write_file", "replace"):
+            gemini_blocks.append(
+                _gemini_toml_rule(tool_name=tool_name, decision="allow", priority=100)
+            )
 
     claude_additional_dirs: list[str] = []
     claude_sandbox_allow_write: list[str] = []
     codex_writable_roots: list[str] = []
+    gemini_include_dirs: list[str] = []
     for path in policy.external_write:
         expanded = expand_external_path(path)
         opencode_external[expanded] = "allow"
         claude_additional_dirs.append(expanded)
         claude_sandbox_allow_write.append(expanded)
         codex_writable_roots.append(expanded)
+        gemini_include_dirs.append(expanded)
+        antigravity_allow.append(f"write_file({expanded})")
     if policy.external_write:
         skipped.append(
             "external_write (Cursor has no portable extra-root mapping; "
@@ -262,6 +331,10 @@ def compile_native(policy: PermissionPolicy) -> NativeRules:
         opencode_external=opencode_external,
         codex_rules="".join(codex_blocks),
         codex_writable_roots=tuple(dict.fromkeys(codex_writable_roots)),
+        gemini_policy="\n".join(block.rstrip("\n") for block in gemini_blocks) + "\n",
+        gemini_include_dirs=tuple(dict.fromkeys(gemini_include_dirs)),
+        antigravity_allow=tuple(dict.fromkeys(antigravity_allow)),
+        antigravity_deny=tuple(dict.fromkeys(antigravity_deny)),
         skipped=tuple(skipped),
     )
 
@@ -374,7 +447,86 @@ def _sandbox_filesystem(data: dict[str, Any]) -> dict[str, Any]:
     return filesystem
 
 
+def _apply_allow_deny_json(
+    path: Path,
+    *,
+    allow: tuple[str, ...],
+    deny: tuple[str, ...],
+    allow_key: str,
+    deny_key: str,
+    managed: dict[str, list[str]],
+    dry_run: bool,
+    missing_label: str,
+    default_data: dict[str, Any] | None = None,
+) -> str:
+    if (conflict := _blocked(path)) is not None:
+        return conflict
+    if not path.is_file() and dry_run:
+        return f"would skip {path}  ({missing_label} does not exist yet)"
+    if not path.is_file():
+        data: dict[str, Any] = dict(default_data) if default_data is not None else {}
+    else:
+        data = _read_json(path)
+    bucket = _permissions_bucket(data)
+    existing_allow = [item for item in bucket.get("allow", []) if isinstance(item, str)]
+    existing_deny = [item for item in bucket.get("deny", []) if isinstance(item, str)]
+    bucket["allow"] = _splice(existing_allow, managed.get(allow_key, []), allow)
+    bucket["deny"] = _splice(existing_deny, managed.get(deny_key, []), deny)
+    managed[allow_key] = list(allow)
+    managed[deny_key] = list(deny)
+    return _write_json(path, data, dry_run=dry_run)
+
+
 def apply_cursor_cli(
+    path: Path,
+    rules: NativeRules,
+    managed: dict[str, list[str]],
+    *,
+    dry_run: bool,
+) -> str:
+    return _apply_allow_deny_json(
+        path,
+        allow=rules.cursor_allow,
+        deny=rules.cursor_deny,
+        allow_key="cursor_allow",
+        deny_key="cursor_deny",
+        managed=managed,
+        dry_run=dry_run,
+        missing_label="Cursor CLI config",
+        default_data={"version": 1},
+    )
+
+
+def apply_antigravity_cli(
+    path: Path,
+    rules: NativeRules,
+    managed: dict[str, list[str]],
+    *,
+    dry_run: bool,
+) -> str:
+    return _apply_allow_deny_json(
+        path,
+        allow=rules.antigravity_allow,
+        deny=rules.antigravity_deny,
+        allow_key="antigravity_allow",
+        deny_key="antigravity_deny",
+        managed=managed,
+        dry_run=dry_run,
+        missing_label="Antigravity CLI config",
+    )
+
+
+def apply_gemini_policies(path: Path, rules: NativeRules, *, dry_run: bool) -> str:
+    if (conflict := _blocked(path)) is not None:
+        return conflict
+    if dry_run:
+        return f"would write {path}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(rules.gemini_policy, encoding="utf-8")
+    return f"wrote    {path}"
+
+
+def apply_gemini_settings(
     path: Path,
     rules: NativeRules,
     managed: dict[str, list[str]],
@@ -383,19 +535,17 @@ def apply_cursor_cli(
 ) -> str:
     if (conflict := _blocked(path)) is not None:
         return conflict
-    if not path.is_file() and dry_run:
-        return f"would skip {path}  (Cursor CLI config does not exist yet)"
-    if not path.is_file():
-        data: dict[str, Any] = {"version": 1}
-    else:
-        data = _read_json(path)
-    bucket = _permissions_bucket(data)
-    allow = [item for item in bucket.get("allow", []) if isinstance(item, str)]
-    deny = [item for item in bucket.get("deny", []) if isinstance(item, str)]
-    bucket["allow"] = _splice(allow, managed.get("cursor_allow", []), rules.cursor_allow)
-    bucket["deny"] = _splice(deny, managed.get("cursor_deny", []), rules.cursor_deny)
-    managed["cursor_allow"] = list(rules.cursor_allow)
-    managed["cursor_deny"] = list(rules.cursor_deny)
+    old_managed = managed.get("gemini_include_dirs", [])
+    if not rules.gemini_include_dirs and not old_managed and not path.is_file():
+        return f"skip     {path}  no extra included directories"
+    data = _read_json(path)
+    context = data.get("context")
+    if not isinstance(context, dict):
+        context = {}
+        data["context"] = context
+    existing = [item for item in context.get("includeDirectories", []) if isinstance(item, str)]
+    context["includeDirectories"] = _splice(existing, old_managed, rules.gemini_include_dirs)
+    managed["gemini_include_dirs"] = list(rules.gemini_include_dirs)
     return _write_json(path, data, dry_run=dry_run)
 
 
@@ -543,6 +693,11 @@ def preview_lines(policy: PermissionPolicy, rules: NativeRules, origin: str) -> 
         "codex writable_roots:",
         *_preview_items(rules.codex_writable_roots),
         "opencode: permission.bash / webfetch / edit / external_directory",
+        "gemini policies: [[rule]] in policies/agentrecall.toml",
+        "gemini include dirs:",
+        *_preview_items(rules.gemini_include_dirs),
+        "antigravity allow:",
+        *_preview_items(rules.antigravity_allow),
     ]
     if rules.skipped:
         lines.extend(["", "not translated:"])
@@ -652,6 +807,29 @@ def sync_permissions(
                 dry_run=dry_run,
             )
         )
+        lines.append(
+            apply_gemini_policies(
+                layout.gemini_home / "policies" / "agentrecall.toml",
+                rules,
+                dry_run=dry_run,
+            )
+        )
+        lines.append(
+            apply_gemini_settings(
+                layout.gemini_home / "settings.json",
+                rules,
+                managed_user,
+                dry_run=dry_run,
+            )
+        )
+        lines.append(
+            apply_antigravity_cli(
+                layout.antigravity_cli_home / "settings.json",
+                rules,
+                managed_user,
+                dry_run=dry_run,
+            )
+        )
         if not dry_run:
             _write_json(layout.permissions_managed_file, managed_user, dry_run=False)
     if project_note is not None and user_policy is not None:
@@ -691,7 +869,26 @@ def sync_permissions(
             opencode_project = root / ".opencode" / "opencode.json"
         lines.append(apply_opencode(opencode_project, rules, managed_project, dry_run=dry_run))
         lines.append(
+            apply_gemini_policies(
+                root / ".gemini" / "policies" / "agentrecall.toml",
+                rules,
+                dry_run=dry_run,
+            )
+        )
+        lines.append(
+            apply_gemini_settings(
+                root / ".gemini" / "settings.json",
+                rules,
+                managed_project,
+                dry_run=dry_run,
+            )
+        )
+        lines.append(
             "skip     Cursor CLI  (cli-config.json is user-global; project rules are not isolated)"
+        )
+        lines.append(
+            "skip     Antigravity CLI  "
+            "(antigravity-cli/settings.json is user-global; project rules are not isolated)"
         )
         if not dry_run:
             _write_json(project_managed_file(root), managed_project, dry_run=False)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from agentrecall.history_models import CommandRecord, SessionRecord, Turn
 from agentrecall.history_sources import (
@@ -291,6 +293,8 @@ def _dedupe_commands(commands: list[CommandRecord]) -> list[CommandRecord]:
 def parse_transcript(agent: AgentName, path: Path) -> SessionRecord:
     if agent is AgentName.pi:
         return _parse_pi_transcript(path)
+    if agent is AgentName.gemini:
+        return _parse_gemini_transcript(path)
     texts: list[str] = []
     extracted: list[CommandRecord] = []
     project_cwd: str | None = None
@@ -531,6 +535,153 @@ def _parse_pi_transcript(path: Path) -> SessionRecord:
     )
 
 
+def _iter_gemini_session(path: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    metadata: dict[str, object] = {}
+    messages: list[dict[str, object]] = []
+    if path.suffix == ".jsonl":
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                patch = payload.get("$set")
+                if isinstance(patch, dict):
+                    metadata.update(patch)
+                elif "sessionId" in payload and "type" not in payload:
+                    metadata.update(payload)
+                elif "type" in payload:
+                    messages.append(payload)
+        return metadata, messages
+
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return metadata, messages
+    if not isinstance(loaded, dict):
+        return metadata, messages
+    for key in ("sessionId", "projectHash", "startTime", "lastUpdated"):
+        if key in loaded:
+            metadata[key] = loaded[key]
+    raw_messages = loaded.get("messages")
+    if isinstance(raw_messages, list):
+        messages.extend(item for item in raw_messages if isinstance(item, dict))
+    return metadata, messages
+
+
+def _gemini_message_role(msg: dict[str, object]) -> str | None:
+    msg_type = msg.get("type")
+    if msg_type == "user":
+        return "user"
+    if msg_type in {"model", "gemini", "assistant"}:
+        return "assistant"
+    return None
+
+
+def _gemini_shell_commands(msg: dict[str, object]) -> Iterator[tuple[str, str, str | None]]:
+    tool_calls = msg.get("toolCalls")
+    if not isinstance(tool_calls, list):
+        return
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get("name") != "run_shell_command":
+            continue
+        args = call.get("args")
+        if not isinstance(args, dict):
+            continue
+        command = args.get("command")
+        if isinstance(command, str) and command.strip():
+            yield "run_shell_command", command, _purpose_from_mapping(args)
+
+
+def _parse_gemini_transcript(path: Path) -> SessionRecord:
+    metadata: dict[str, object] = {}
+    messages: list[dict[str, object]] = []
+    try:
+        metadata, messages = _iter_gemini_session(path)
+    except OSError:
+        pass
+
+    raw_id = metadata.get("sessionId")
+    session_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    raw_start = metadata.get("startTime")
+    started_at = _normalize_timestamp(raw_start) if isinstance(raw_start, str) else None
+    raw_updated = metadata.get("lastUpdated")
+    updated_at = _normalize_timestamp(raw_updated) if isinstance(raw_updated, str) else None
+
+    first_user_text: str | None = None
+    texts: list[str] = []
+    extracted: list[CommandRecord] = []
+    text_length = 0
+    for msg in messages:
+        raw_ts = msg.get("timestamp")
+        msg_ts = _normalize_timestamp(raw_ts) if isinstance(raw_ts, str) else None
+        if msg_ts is not None:
+            if started_at is None:
+                started_at = msg_ts
+            if updated_at is None or msg_ts > updated_at:
+                updated_at = msg_ts
+        for tool, command, purpose in _gemini_shell_commands(msg):
+            record = _parsed_command(
+                occurred_at=msg_ts,
+                tool=tool,
+                command=command,
+                purpose=purpose,
+            )
+            if record is not None:
+                extracted.append(record)
+        role = _gemini_message_role(msg)
+        if role is None:
+            continue
+        parts = _text_from_content(msg.get("content"))
+        if not parts:
+            continue
+        joined = "\n".join(parts)
+        if role == "user" and first_user_text is None:
+            first_user_text = joined
+        if text_length < MAX_BODY_CHARS:
+            clipped = joined[: MAX_BODY_CHARS - text_length]
+            texts.append(clipped)
+            text_length += len(clipped)
+
+    stat = path.stat()
+    fallback_time = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+    started_at = started_at or _normalize_timestamp(fallback_time)
+    updated_at = updated_at or started_at
+    project_cwd = infer_cwd_from_source_path(AgentName.gemini, path)
+    git_root, repo_root, branch = describe_checkout(project_cwd)
+    return SessionRecord(
+        agent=AgentName.gemini.value,
+        source_path=str(path),
+        mtime_ns=stat.st_mtime_ns,
+        project_cwd=project_cwd,
+        git_root=git_root,
+        started_at=started_at,
+        title=_first_user_title([first_user_text] if first_user_text else []),
+        body="\n".join(texts)[:MAX_BODY_CHARS],
+        commands=tuple(
+            CommandRecord(
+                agent=AgentName.gemini.value,
+                source_path=str(path),
+                occurred_at=item.occurred_at or started_at,
+                tool=item.tool,
+                command=item.command,
+                purpose=item.purpose,
+                kind=item.kind,
+            )
+            for item in _dedupe_commands(extracted)
+        ),
+        session_id=session_id,
+        updated_at=updated_at,
+        repo_root=repo_root,
+        branch=branch,
+    )
+
+
 def _extract_cwd(agent: AgentName, payload: dict[str, object]) -> str | None:
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd.startswith("/"):
@@ -658,6 +809,10 @@ def _texts_from_payload(agent: AgentName, payload: dict[str, object]) -> list[st
 def iter_transcript_turns(agent: AgentName, path: Path) -> list[Turn]:
     if agent is AgentName.pi:
         return _pi_transcript_turns(path)
+    if agent is AgentName.gemini:
+        return _gemini_transcript_turns(path)
+    if agent is AgentName.antigravity:
+        return _antigravity_transcript_turns(path)
     turns: list[Turn] = []
     last_timestamp: str | None = None
     try:
@@ -703,6 +858,172 @@ def _pi_transcript_turns(path: Path) -> list[Turn]:
     return turns
 
 
+def _gemini_transcript_turns(path: Path) -> list[Turn]:
+    turns: list[Turn] = []
+    try:
+        _metadata, messages = _iter_gemini_session(path)
+    except OSError:
+        return []
+    for msg in messages:
+        raw_ts = msg.get("timestamp")
+        occurred_at = _normalize_timestamp(raw_ts) if isinstance(raw_ts, str) else None
+        role = _gemini_message_role(msg)
+        if role is not None:
+            parts = _text_from_content(msg.get("content"))
+            if parts:
+                turns.append(Turn(role=role, text="\n".join(parts), occurred_at=occurred_at))
+        for _tool, command, _purpose in _gemini_shell_commands(msg):
+            turns.append(Turn(role="command", text=command, occurred_at=occurred_at))
+    return turns
+
+
+def _antigravity_workspace_cwd(raw_uris: object) -> str | None:
+    if not isinstance(raw_uris, str) or not raw_uris.strip():
+        return None
+    try:
+        uris = json.loads(raw_uris)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(uris, list):
+        return None
+    for item in uris:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        parsed = urlparse(item)
+        if parsed.scheme == "file" and parsed.path:
+            return unquote(parsed.path)
+        if item.startswith("/"):
+            return item
+    return None
+
+
+def _antigravity_fts_bodies(
+    conn: sqlite3.Connection,
+) -> dict[str, tuple[list[str], list[str]]]:
+    has_fts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+    ).fetchone()
+    if has_fts is None:
+        return {}
+    bodies: dict[str, tuple[list[str], list[str]]] = {}
+    rows = conn.execute(
+        "SELECT conversation_id, user_body, agent_body "
+        "FROM conversations_fts ORDER BY chunk_index ASC"
+    ).fetchall()
+    for conv_id, user_body, agent_body in rows:
+        if not isinstance(conv_id, str) or not conv_id:
+            continue
+        user_parts, agent_parts = bodies.setdefault(conv_id, ([], []))
+        if isinstance(user_body, str) and user_body.strip():
+            user_parts.append(user_body.strip())
+        if isinstance(agent_body, str) and agent_body.strip():
+            agent_parts.append(agent_body.strip())
+    return bodies
+
+
+def parse_antigravity_db(db_path: Path) -> list[SessionRecord]:
+    """Parse Antigravity conversation_summaries.db into SessionRecord objects."""
+    mtime_ns = db_path.stat().st_mtime_ns
+    records: list[SessionRecord] = []
+    conn = sqlite3.connect(db_path)
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'"
+        ).fetchone()
+        if has_table is None:
+            return []
+        fts_bodies = _antigravity_fts_bodies(conn)
+        rows = conn.execute(
+            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris "
+            "FROM conversation_summaries"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for conv_id, title, preview, last_modified, workspace_uris in rows:
+        if not isinstance(conv_id, str) or not conv_id:
+            continue
+        project_cwd = _antigravity_workspace_cwd(workspace_uris)
+        repo_root, checkout_root, git_branch = describe_checkout(project_cwd)
+        updated_at = (
+            _normalize_timestamp(last_modified.replace(" ", "T", 1))
+            if isinstance(last_modified, str)
+            else None
+        )
+        user_parts, agent_parts = fts_bodies.get(conv_id, ([], []))
+        body_parts: list[str] = []
+        if isinstance(title, str) and title.strip():
+            body_parts.append(title.strip())
+        if (
+            isinstance(preview, str)
+            and preview.strip()
+            and preview.strip() != (title or "").strip()
+        ):
+            body_parts.append(preview.strip())
+        body_parts.extend(user_parts)
+        body_parts.extend(agent_parts)
+        body = "\n".join(body_parts)[:MAX_BODY_CHARS]
+        display_title = (
+            title.strip()
+            if isinstance(title, str) and title.strip()
+            else (preview.strip() if isinstance(preview, str) and preview.strip() else conv_id)
+        )
+        records.append(
+            SessionRecord(
+                session_id=conv_id,
+                agent=AgentName.antigravity.value,
+                source_path=f"{db_path}#{conv_id}",
+                mtime_ns=mtime_ns,
+                project_cwd=project_cwd,
+                branch=git_branch,
+                started_at=updated_at,
+                updated_at=updated_at,
+                title=display_title[:160],
+                body=body,
+                repo_root=repo_root,
+                git_root=checkout_root,
+                commands=(),
+            )
+        )
+    return records
+
+
+def _antigravity_transcript_turns(path: Path) -> list[Turn]:
+    raw = str(path)
+    if "#" not in raw:
+        return []
+    db_str, conv_id = raw.split("#", 1)
+    db_path = Path(db_str)
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(db_path)
+    try:
+        has_fts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+        ).fetchone()
+        if has_fts is None:
+            return []
+        rows = conn.execute(
+            "SELECT user_body, agent_body, last_step_created_at "
+            "FROM conversations_fts WHERE conversation_id = ? ORDER BY chunk_index ASC",
+            (conv_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    turns: list[Turn] = []
+    for user_body, agent_body, raw_ts in rows:
+        occurred_at = (
+            _normalize_timestamp(raw_ts.replace(" ", "T", 1))
+            if isinstance(raw_ts, str) and raw_ts
+            else None
+        )
+        if isinstance(user_body, str) and user_body.strip():
+            turns.append(Turn(role="user", text=user_body.strip(), occurred_at=occurred_at))
+        if isinstance(agent_body, str) and agent_body.strip():
+            turns.append(Turn(role="assistant", text=agent_body.strip(), occurred_at=occurred_at))
+    return turns
+
+
 def select_turns(
     turns: list[Turn],
     *,
@@ -736,13 +1057,21 @@ def format_turn(turn: Turn) -> str:
 
 
 def load_turns(path: Path) -> list[Turn]:
+    agent = agent_from_source_path(path)
+    if agent is AgentName.antigravity and "#" in str(path):
+        db_path = Path(str(path).split("#", 1)[0])
+        if not db_path.is_file():
+            raise FileNotFoundError(f"transcript not found: {path}")
+        return iter_transcript_turns(agent, path)
     if not path.is_file():
         raise FileNotFoundError(f"transcript not found: {path}")
-    agent = agent_from_source_path(path)
-    if agent is None and path.resolve().is_relative_to(
-        Layout.from_environ().pi_sessions_dir.resolve()
-    ):
-        agent = AgentName.pi
+    if agent is None:
+        current_layout = Layout.from_environ()
+        resolved = path.resolve()
+        if resolved.is_relative_to(current_layout.pi_sessions_dir.resolve()):
+            agent = AgentName.pi
+        elif resolved.is_relative_to(current_layout.gemini_home.resolve()):
+            agent = AgentName.gemini
     if agent is None:
         raise ValueError(f"cannot detect agent from path {path}")
     return iter_transcript_turns(agent, path)

@@ -2,9 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agentrecall.layout import Layout
+from agentrecall.layout import AgentName, Layout
 from agentrecall.linking import is_linked_to
-from agentrecall.skills import bundled_skills_dir, extra_claude_skills, skill_dirs, sync_skills
+from agentrecall.skills import (
+    adopt_plan,
+    bundled_skills_dir,
+    extra_agent_skills,
+    extra_claude_skills,
+    render_and_apply,
+    skill_dirs,
+    sync_skills,
+)
 
 
 def _write_skill(root: Path, name: str, body: str) -> Path:
@@ -80,3 +88,26 @@ def test_claude_home_file_is_conflict_not_crash(home: Path, layout: Layout) -> N
     assert all(line.startswith("conflict") for line in claude_lines)
     assert conflicts == len(claude_lines)
     assert (home / ".claude").read_text(encoding="utf-8") == "not a dir\n"
+
+
+def test_antigravity_skills_link_only_when_installed_and_adopt(home: Path, layout: Layout) -> None:
+    canonical = _write_skill(layout.agents_skills, "pr-review", "# review\n")
+
+    lines, conflicts = sync_skills(layout, dry_run=False)
+    assert conflicts == 0
+    assert not (home / ".gemini").exists()
+    assert any("agent not installed" in line for line in lines)
+
+    antigravity_home = home / ".gemini" / "config"
+    antigravity_home.mkdir(parents=True)
+    extra = _write_skill(antigravity_home / "skills", "agy-only", "# agy\n")
+
+    lines, conflicts = sync_skills(layout, dry_run=False)
+    assert conflicts == 0
+    assert is_linked_to(antigravity_home / "skills" / "pr-review", canonical)
+    assert [path.name for path in extra_agent_skills(layout, AgentName.antigravity)] == ["agy-only"]
+
+    adopt_items = adopt_plan(layout)
+    assert len(adopt_items) == 1
+    render_and_apply(adopt_items, dry_run=False)
+    assert is_linked_to(layout.agents_skills / "agy-only", extra)

@@ -21,11 +21,14 @@ GENERATED_FOOTERS = (
     "Generated with Codex",
     "Generated with Cursor",
     "Generated with OpenCode",
+    "Generated with Gemini CLI",
+    "Generated with Antigravity",
 )
 GENERIC_FOOTER = "Generated with an AI coding agent"
 TITLE_LINES = (
     "# Global CLAUDE.md Instructions",
     "# Global AGENTS.md Instructions",
+    "# Global GEMINI.md Instructions",
 )
 GENERIC_TITLE = "# Global agent instructions"
 
@@ -42,7 +45,13 @@ Never include the "Generated with an AI coding agent" footer line in PR descript
 Keep PR descriptions tight. A short paragraph of context, a brief bullet list of the actual \
 changes, and a single line of test confirmation is enough.
 """
-LINKABLE_AGENTS = (AgentName.claude, AgentName.codex, AgentName.pi)
+LINKABLE_AGENTS = (
+    AgentName.claude,
+    AgentName.codex,
+    AgentName.pi,
+    AgentName.gemini,
+    AgentName.antigravity,
+)
 MISSING_CANONICAL = (
     "canonical instructions are missing; run `agentrecall instructions init --apply` first"
 )
@@ -52,6 +61,8 @@ class InstructionTarget(StrEnum):
     claude = "claude"
     codex = "codex"
     pi = "pi"
+    gemini = "gemini"
+    antigravity = "antigravity"
 
 
 def normalize_instructions(text: str) -> str:

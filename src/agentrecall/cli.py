@@ -42,7 +42,13 @@ from agentrecall.permissions import (
     sync_permissions,
 )
 from agentrecall.project import sync_project
-from agentrecall.skills import adopt_plan, render_and_apply, sync_skills
+from agentrecall.skills import (
+    SKILL_LINK_AGENTS,
+    SkillTarget,
+    adopt_plan,
+    render_and_apply,
+    sync_skills,
+)
 from agentrecall.status import status_lines
 from agentrecall.upgrade import (
     apply_upgrade,
@@ -205,6 +211,10 @@ def upgrade_cmd(
 @skills_app.callback(invoke_without_command=True)
 def skills_root(
     ctx: typer.Context,
+    agent: Annotated[
+        SkillTarget | None,
+        typer.Option("--agent", help="Link only claude or antigravity."),
+    ] = None,
     apply: Annotated[
         bool,
         typer.Option("--apply", help="Write links. Default is dry-run."),
@@ -214,14 +224,20 @@ def skills_root(
         typer.Option("--link-mode", help="Skill folders always symlink. Kept for CLI consistency."),
     ] = LinkMode.auto,
 ) -> None:
-    """Link ~/.agents/skills into Claude Code (dry-run unless --apply)."""
+    """Link ~/.agents/skills into Claude Code and Antigravity (dry-run unless --apply)."""
     ctx.obj = {"apply": apply, "link_mode": link_mode}
     if ctx.invoked_subcommand is not None:
         return
     if link_mode is LinkMode.hardlink:
         typer.echo("Note: skill folders cannot be hardlinked; using directory symlinks.", err=True)
     dry_run = not apply
-    lines, conflicts = sync_skills(_layout(), dry_run=dry_run)
+    agents = SKILL_LINK_AGENTS if agent is None else (AgentName(agent.value),)
+    lines, conflicts = sync_skills(
+        _layout(),
+        dry_run=dry_run,
+        agents=agents,
+        skip_missing_homes=agent is None,
+    )
     if dry_run:
         lines.insert(0, "dry-run (pass --apply to write)")
     _echo_lines(lines)
@@ -230,12 +246,12 @@ def skills_root(
 
 @skills_app.command("adopt")
 def skills_adopt(ctx: typer.Context) -> None:
-    """Link Claude-only skills into ~/.agents/skills so other agents can see them."""
+    """Link Claude- or Antigravity-only skills into ~/.agents/skills so other agents see them."""
     apply = bool(ctx.obj and ctx.obj.get("apply"))
     dry_run = not apply
     items = adopt_plan(_layout())
     if not items:
-        typer.echo("no Claude-only skills to adopt")
+        typer.echo("no agent-only skills to adopt")
         return
     if dry_run:
         typer.echo("dry-run (pass --apply to write)")
@@ -256,7 +272,7 @@ def instructions_root(
         typer.Option("--link-mode", help="auto (symlink then hardlink), symlink, or hardlink."),
     ] = LinkMode.auto,
 ) -> None:
-    """Create ~/.agents/AGENTS.md and link Claude, Codex, and Pi instruction files to it."""
+    """Create ~/.agents/AGENTS.md and link agent instruction files to it."""
     ctx.obj = {"apply": apply, "link_mode": link_mode}
     if ctx.invoked_subcommand is not None:
         return
@@ -292,7 +308,7 @@ def instructions_link(
     ctx: typer.Context,
     agent: Annotated[
         InstructionTarget | None,
-        typer.Option("--agent", help="Link only claude, codex, or pi."),
+        typer.Option("--agent", help="Link only claude, codex, pi, gemini, or antigravity."),
     ] = None,
     apply: Annotated[
         bool,
@@ -303,7 +319,7 @@ def instructions_link(
         typer.Option("--link-mode", help="auto (symlink then hardlink), symlink, or hardlink."),
     ] = None,
 ) -> None:
-    """Link canonical instructions into Claude, Codex, and Pi."""
+    """Link canonical instructions into Claude, Codex, Pi, Gemini CLI, and Antigravity."""
     apply = apply or bool(ctx.obj and ctx.obj.get("apply"))
     parent_mode = ctx.obj.get("link_mode") if ctx.obj else None
     mode = link_mode or parent_mode or LinkMode.auto
@@ -485,7 +501,7 @@ def history_search(
     ] = None,
     agent: Annotated[
         str | None,
-        typer.Option("--agent", help="Limit to claude, cursor, codex, or pi."),
+        typer.Option("--agent", help="Limit to claude, cursor, codex, pi, or gemini."),
     ] = None,
     all_projects: Annotated[
         bool,
@@ -595,7 +611,7 @@ def history_list(
     ] = None,
     agent: Annotated[
         str | None,
-        typer.Option("--agent", help="Limit to claude, cursor, codex, or pi."),
+        typer.Option("--agent", help="Limit to claude, cursor, codex, pi, or gemini."),
     ] = None,
     all_projects: Annotated[
         bool,
@@ -719,7 +735,7 @@ def history_commands(
     ] = None,
     agent: Annotated[
         str | None,
-        typer.Option("--agent", help="Limit to claude, cursor, codex, or pi."),
+        typer.Option("--agent", help="Limit to claude, cursor, codex, pi, or gemini."),
     ] = None,
     kind: Annotated[
         str | None,
