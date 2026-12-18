@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,12 +19,14 @@ from agentrecall.history_parsing import (
     format_turn,
     iter_transcript_turns,
     load_turns,
+    parse_antigravity_db,
     parse_transcript,
     select_turns,
 )
 from agentrecall.history_sources import (
     ProjectScope,
     agent_from_source_path,
+    antigravity_db_paths,
     belongs_to_project,
     checkout_name,
     decode_encoded_project,
@@ -168,6 +171,20 @@ def reindex(
             skipped += 1
             continue
         records.append(record)
+    for db_path in antigravity_db_paths(layout):
+        try:
+            agy_records = parse_antigravity_db(db_path)
+        except (OSError, sqlite3.Error):
+            continue
+        for record in agy_records:
+            observed.add(record.source_path)
+            if not stale_schema and known.get(record.source_path) == record.mtime_ns:
+                skipped += 1
+                continue
+            if scope is not None and not scope.contains(record):
+                skipped += 1
+                continue
+            records.append(record)
     deleted_paths = known.keys() - observed
     if records or deleted_paths or stale_schema:
         _write_records(

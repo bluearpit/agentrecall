@@ -251,7 +251,22 @@ def agent_from_source_path(path: Path) -> AgentName | None:
         return AgentName.pi
     if ("/.gemini/" in posix or posix.startswith(".gemini/")) and "chats" in parts:
         return AgentName.gemini
+    if (
+        "/.gemini/antigravity/" in posix
+        or posix.startswith(".gemini/antigravity/")
+        or "/.gemini/antigravity-cli/" in posix
+        or posix.startswith(".gemini/antigravity-cli/")
+    ):
+        return AgentName.antigravity
     return None
+
+
+def antigravity_db_paths(layout: Layout) -> list[Path]:
+    candidates = (
+        layout.home / ".gemini" / "antigravity" / "conversation_summaries.db",
+        layout.antigravity_cli_home / "conversation_summaries.db",
+    )
+    return [path for path in candidates if path.is_file()]
 
 
 def _infer_gemini_cwd(path: Path) -> str | None:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from agentrecall.history_models import CommandRecord, SessionRecord, Turn
 from agentrecall.history_sources import (
@@ -809,6 +811,8 @@ def iter_transcript_turns(agent: AgentName, path: Path) -> list[Turn]:
         return _pi_transcript_turns(path)
     if agent is AgentName.gemini:
         return _gemini_transcript_turns(path)
+    if agent is AgentName.antigravity:
+        return _antigravity_transcript_turns(path)
     turns: list[Turn] = []
     last_timestamp: str | None = None
     try:
@@ -873,6 +877,153 @@ def _gemini_transcript_turns(path: Path) -> list[Turn]:
     return turns
 
 
+def _antigravity_workspace_cwd(raw_uris: object) -> str | None:
+    if not isinstance(raw_uris, str) or not raw_uris.strip():
+        return None
+    try:
+        uris = json.loads(raw_uris)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(uris, list):
+        return None
+    for item in uris:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        parsed = urlparse(item)
+        if parsed.scheme == "file" and parsed.path:
+            return unquote(parsed.path)
+        if item.startswith("/"):
+            return item
+    return None
+
+
+def _antigravity_fts_bodies(
+    conn: sqlite3.Connection,
+) -> dict[str, tuple[list[str], list[str]]]:
+    has_fts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+    ).fetchone()
+    if has_fts is None:
+        return {}
+    bodies: dict[str, tuple[list[str], list[str]]] = {}
+    rows = conn.execute(
+        "SELECT conversation_id, user_body, agent_body "
+        "FROM conversations_fts ORDER BY chunk_index ASC"
+    ).fetchall()
+    for conv_id, user_body, agent_body in rows:
+        if not isinstance(conv_id, str) or not conv_id:
+            continue
+        user_parts, agent_parts = bodies.setdefault(conv_id, ([], []))
+        if isinstance(user_body, str) and user_body.strip():
+            user_parts.append(user_body.strip())
+        if isinstance(agent_body, str) and agent_body.strip():
+            agent_parts.append(agent_body.strip())
+    return bodies
+
+
+def parse_antigravity_db(db_path: Path) -> list[SessionRecord]:
+    """Parse Antigravity conversation_summaries.db into SessionRecord objects."""
+    mtime_ns = db_path.stat().st_mtime_ns
+    records: list[SessionRecord] = []
+    conn = sqlite3.connect(db_path)
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'"
+        ).fetchone()
+        if has_table is None:
+            return []
+        fts_bodies = _antigravity_fts_bodies(conn)
+        rows = conn.execute(
+            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris "
+            "FROM conversation_summaries"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for conv_id, title, preview, last_modified, workspace_uris in rows:
+        if not isinstance(conv_id, str) or not conv_id:
+            continue
+        project_cwd = _antigravity_workspace_cwd(workspace_uris)
+        repo_root, checkout_root, git_branch = describe_checkout(project_cwd)
+        updated_at = (
+            _normalize_timestamp(last_modified.replace(" ", "T", 1))
+            if isinstance(last_modified, str)
+            else None
+        )
+        user_parts, agent_parts = fts_bodies.get(conv_id, ([], []))
+        body_parts: list[str] = []
+        if isinstance(title, str) and title.strip():
+            body_parts.append(title.strip())
+        if (
+            isinstance(preview, str)
+            and preview.strip()
+            and preview.strip() != (title or "").strip()
+        ):
+            body_parts.append(preview.strip())
+        body_parts.extend(user_parts)
+        body_parts.extend(agent_parts)
+        body = "\n".join(body_parts)[:MAX_BODY_CHARS]
+        display_title = (
+            title.strip()
+            if isinstance(title, str) and title.strip()
+            else (preview.strip() if isinstance(preview, str) and preview.strip() else conv_id)
+        )
+        records.append(
+            SessionRecord(
+                session_id=conv_id,
+                agent=AgentName.antigravity.value,
+                source_path=f"{db_path}#{conv_id}",
+                mtime_ns=mtime_ns,
+                project_cwd=project_cwd,
+                branch=git_branch,
+                started_at=updated_at,
+                updated_at=updated_at,
+                title=display_title[:160],
+                body=body,
+                repo_root=repo_root,
+                git_root=checkout_root,
+                commands=(),
+            )
+        )
+    return records
+
+
+def _antigravity_transcript_turns(path: Path) -> list[Turn]:
+    raw = str(path)
+    if "#" not in raw:
+        return []
+    db_str, conv_id = raw.split("#", 1)
+    db_path = Path(db_str)
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(db_path)
+    try:
+        has_fts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+        ).fetchone()
+        if has_fts is None:
+            return []
+        rows = conn.execute(
+            "SELECT user_body, agent_body, last_step_created_at "
+            "FROM conversations_fts WHERE conversation_id = ? ORDER BY chunk_index ASC",
+            (conv_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    turns: list[Turn] = []
+    for user_body, agent_body, raw_ts in rows:
+        occurred_at = (
+            _normalize_timestamp(raw_ts.replace(" ", "T", 1))
+            if isinstance(raw_ts, str) and raw_ts
+            else None
+        )
+        if isinstance(user_body, str) and user_body.strip():
+            turns.append(Turn(role="user", text=user_body.strip(), occurred_at=occurred_at))
+        if isinstance(agent_body, str) and agent_body.strip():
+            turns.append(Turn(role="assistant", text=agent_body.strip(), occurred_at=occurred_at))
+    return turns
+
+
 def select_turns(
     turns: list[Turn],
     *,
@@ -906,9 +1057,14 @@ def format_turn(turn: Turn) -> str:
 
 
 def load_turns(path: Path) -> list[Turn]:
+    agent = agent_from_source_path(path)
+    if agent is AgentName.antigravity and "#" in str(path):
+        db_path = Path(str(path).split("#", 1)[0])
+        if not db_path.is_file():
+            raise FileNotFoundError(f"transcript not found: {path}")
+        return iter_transcript_turns(agent, path)
     if not path.is_file():
         raise FileNotFoundError(f"transcript not found: {path}")
-    agent = agent_from_source_path(path)
     if agent is None:
         current_layout = Layout.from_environ()
         resolved = path.resolve()
